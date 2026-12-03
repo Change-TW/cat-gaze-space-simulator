@@ -625,6 +625,102 @@
       }
     ];
 
+    // 智慧外圍連通白底去除演算法（從四角邊緣洪水填充，只去除背景白底，完整保留米白花盆與白石頭！）
+    function removeOuterWhiteBackground(imgElement) {
+      return new Promise((resolve) => {
+        try {
+          const canvas = document.createElement('canvas');
+          const maxDim = 650;
+          const scale = Math.min(1, maxDim / Math.max(imgElement.naturalWidth, imgElement.naturalHeight));
+          const w = Math.round(imgElement.naturalWidth * scale);
+          const h = Math.round(imgElement.naturalHeight * scale);
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(imgElement, 0, 0, w, h);
+
+          const imgData = ctx.getImageData(0, 0, w, h);
+          const data = imgData.data;
+          const visited = new Uint8Array(w * h);
+          const queue = new Int32Array(w * h);
+          let head = 0, tail = 0;
+
+          function isBgWhite(idx) {
+            const p = idx * 4;
+            const r = data[p], g = data[p + 1], b = data[p + 2], a = data[p + 3];
+            if (a < 20) return true;
+            const brightness = (r + g + b) / 3;
+            const maxDiff = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b));
+            return brightness > 224 && maxDiff < 24;
+          }
+
+          // 從四邊邊界加入起始點
+          for (let x = 0; x < w; x++) {
+            const top = x;
+            const bottom = (h - 1) * w + x;
+            if (!visited[top] && isBgWhite(top)) { visited[top] = 1; queue[tail++] = top; }
+            if (!visited[bottom] && isBgWhite(bottom)) { visited[bottom] = 1; queue[tail++] = bottom; }
+          }
+          for (let y = 0; y < h; y++) {
+            const left = y * w;
+            const right = y * w + (w - 1);
+            if (!visited[left] && isBgWhite(left)) { visited[left] = 1; queue[tail++] = left; }
+            if (!visited[right] && isBgWhite(right)) { visited[right] = 1; queue[tail++] = right; }
+          }
+
+          // BFS 連通擴散去除外圍白底
+          while (head < tail) {
+            const curr = queue[head++];
+            data[curr * 4 + 3] = 0;
+            const cx = curr % w;
+            const cy = (curr - cx) / w;
+
+            if (cx > 0) {
+              const n = curr - 1;
+              if (!visited[n] && isBgWhite(n)) { visited[n] = 1; queue[tail++] = n; }
+            }
+            if (cx < w - 1) {
+              const n = curr + 1;
+              if (!visited[n] && isBgWhite(n)) { visited[n] = 1; queue[tail++] = n; }
+            }
+            if (cy > 0) {
+              const n = curr - w;
+              if (!visited[n] && isBgWhite(n)) { visited[n] = 1; queue[tail++] = n; }
+            }
+            if (cy < h - 1) {
+              const n = curr + w;
+              if (!visited[n] && isBgWhite(n)) { visited[n] = 1; queue[tail++] = n; }
+            }
+          }
+
+          // 邊緣羽化抗鋸齒（柔化植物葉緣一圈像素）
+          for (let y = 1; y < h - 1; y++) {
+            for (let x = 1; x < w - 1; x++) {
+              const idx = y * w + x;
+              if (visited[idx] === 0) {
+                const p = idx * 4;
+                const r = data[p], g = data[p + 1], b = data[p + 2];
+                const brightness = (r + g + b) / 3;
+                if (brightness > 205) {
+                  const hasTransparentNeighbor =
+                    visited[idx - 1] === 1 || visited[idx + 1] === 1 ||
+                    visited[idx - w] === 1 || visited[idx + w] === 1;
+                  if (hasTransparentNeighbor) {
+                    data[p + 3] = Math.round(data[p + 3] * 0.45);
+                  }
+                }
+              }
+            }
+          }
+
+          ctx.putImageData(imgData, 0, 0);
+          resolve(canvas.toDataURL('image/png'));
+        } catch (err) {
+          resolve(imgElement.src);
+        }
+      });
+    }
+
     function getFallbackSVG(id) {
       const svgs = {
         ponytail: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 240"><ellipse cx="100" cy="224" rx="46" ry="10" fill="rgba(0,0,0,0.18)"/><path d="M62 155 L138 155 L130 220 C130 226 70 226 70 220 Z" fill="#B0C4B8"/><ellipse cx="100" cy="155" rx="38" ry="9" fill="#E8ECE4"/><path d="M88 155 C86 130 92 110 95 95 L105 95 C108 110 114 130 112 155 Z" fill="#8C6D46"/><g stroke="#5E7A47" stroke-width="3.5" fill="none" stroke-linecap="round"><path d="M100 95 Q60 55 32 105"/><path d="M100 95 Q70 40 48 85"/><path d="M100 95 Q90 35 82 78"/><path d="M100 95 Q115 35 125 80"/><path d="M100 95 Q138 45 156 92"/></g></svg>`,
@@ -672,6 +768,7 @@
     let shadowEnabled = true;
     let compareEnabled = false;
     let discountAmount = 0;
+    const processedPlantCache = {};
 
     const stage = document.getElementById('stage');
     const roomBg = document.getElementById('room-bg');
@@ -688,6 +785,24 @@
       toast._t = setTimeout(() => toast.classList.remove('show'), 2400);
     }
 
+    // 預載並自動去背所有 ./plants/ 圖片
+    function preloadTransparentPlants() {
+      return Promise.all(PLANTS.map(p => new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = async () => {
+          const cleanUrl = await removeOuterWhiteBackground(img);
+          processedPlantCache[p.id] = cleanUrl;
+          resolve();
+        };
+        img.onerror = () => {
+          processedPlantCache[p.id] = getFallbackSVG(p.id);
+          resolve();
+        };
+        img.src = p.image;
+      })));
+    }
+
     function initDemo() {
       roomBg.src = createDemoRoomDataURL();
       placedItems = [];
@@ -701,8 +816,9 @@
       PLANTS.forEach(p => {
         const card = document.createElement('div');
         card.className = 'plant-card';
+        const srcUrl = processedPlantCache[p.id] || p.image;
         card.innerHTML = `
-          <img class="plant-thumb" src="${p.image}" onerror="this.onerror=null;this.src='${getFallbackSVG(p.id)}'" alt="${p.name}">
+          <img class="plant-thumb" src="${srcUrl}" onerror="this.onerror=null;this.src='${getFallbackSVG(p.id)}'" alt="${p.name}">
           <div class="plant-info">
             <h4>+ ${p.name.split('（')[0]}</h4>
             <p>${p.light}</p>
@@ -718,11 +834,12 @@
 
     function addPlantToStage(plantDef, customDataUrl = null) {
       const uid = 'item_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
+      const resolvedImg = customDataUrl || processedPlantCache[plantDef.id] || plantDef.image;
       const item = {
         uid,
         id: plantDef.id,
         name: plantDef.name,
-        image: customDataUrl || plantDef.image,
+        image: resolvedImg,
         fallback: customDataUrl || getFallbackSVG(plantDef.id),
         light: plantDef.light,
         safety: plantDef.safety,
@@ -878,30 +995,8 @@
       const reader = new FileReader();
       reader.onload = (ev) => {
         const img = new Image();
-        img.onload = () => {
-          const canvas = document.createElement('canvas');
-          const maxDim = 600;
-          const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-          canvas.width = img.width * scale;
-          canvas.height = img.height * scale;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const data = imgData.data;
-          for (let i = 0; i < data.length; i += 4) {
-            const r = data[i], g = data[i + 1], b = data[i + 2];
-            const brightness = (r + g + b) / 3;
-            const maxDiff = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b));
-            if (brightness > 238 && maxDiff < 18) {
-              data[i + 3] = 0;
-            } else if (brightness > 220 && maxDiff < 22) {
-              data[i + 3] = Math.round(((238 - brightness) / 18) * 255);
-            }
-          }
-          ctx.putImageData(imgData, 0, 0);
-          const transparentUrl = canvas.toDataURL('image/png');
-
+        img.onload = async () => {
+          const transparentUrl = await removeOuterWhiteBackground(img);
           addPlantToStage({
             id: 'custom_' + Date.now(),
             name: '自訂實體植栽（安全認證）',
@@ -953,7 +1048,6 @@
       showToast(`已帶入 ${placedItems.length} 盆配置方案（實付 $${finalPrice}），即將跳轉預約確認！`);
     });
 
-    // Export High-Res JPG with Brand Logo & Watermark
     document.getElementById('export-btn').addEventListener('click', () => {
       const canvas = document.createElement('canvas');
       const w = 1200, h = 900;
@@ -1000,7 +1094,6 @@
         }
       });
 
-      // Bottom Certification Banner with Circular Logo
       const bannerH = 92;
       ctx.fillStyle = 'rgba(44, 51, 39, 0.90)';
       ctx.fillRect(0, h - bannerH, w, bannerH);
@@ -1033,11 +1126,14 @@
       link.download = 'cat-gaze-space-preview.jpg';
       link.href = canvas.toDataURL('image/jpeg', 0.92);
       link.click();
-      showToast('已匯出含品牌 LOGO 的合成預覽圖！');
+      showToast('已匯出含品牌 LOGO 的透明合成預覽圖！');
     });
 
-    renderCatalog();
-    initDemo();
+    // 啟動：先完成 4 張植物圖自動去背，再渲染畫面
+    preloadTransparentPlants().then(() => {
+      renderCatalog();
+      initDemo();
+    });
   </script>
 </body>
 </html>
